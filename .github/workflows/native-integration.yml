@@ -25,6 +25,7 @@ jobs:
             config: '-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF'
           - name: Release AVX2 fallback
             pgo: false
+            audio_parity: true
             config: '-DCMAKE_BUILD_TYPE=Release -DDPDF_ENABLE_AVX_VNNI=OFF'
           - name: ASan and UBSan
             pgo: false
@@ -68,6 +69,44 @@ jobs:
       - name: Run contracts for both models
         if: '!matrix.pgo'
         run: ctest --test-dir build/ci --output-on-failure --parallel 1
+      - name: Check out the pull request base for audio parity
+        if: github.event_name == 'pull_request' && matrix.audio_parity
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: parity-base
+          persist-credentials: false
+      - name: Build the base AVX2 library
+        if: github.event_name == 'pull_request' && matrix.audio_parity
+        working-directory: parity-base/optimized_inference
+        run: |
+          cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DDPDF_ENABLE_AVX_VNNI=OFF
+          cmake --build build/ci --parallel 2 --target dpdfnet
+      - name: Set up Python for audio parity
+        if: github.event_name == 'pull_request' && matrix.audio_parity
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Compare noisy speech outputs and state against the base
+        if: github.event_name == 'pull_request' && matrix.audio_parity
+        run: |
+          python -m pip install -r examples/requirements.txt
+          fixtures="$RUNNER_TEMP/dpdfnet-noisy"
+          mkdir -p "$fixtures"
+          source='https://raw.githubusercontent.com/Fovty/HushMic/ede5673734f4bd8f3676c1195464bb0b146ddb8a/tests/fixtures'
+          while read -r checksum file; do
+            curl --fail --silent --show-error --location --retry 3 --max-time 30 "$source/$file" -o "$fixtures/$file"
+          done < tests/noisy_fixtures.sha256
+          (cd "$fixtures" && sha256sum --strict --check "$GITHUB_WORKSPACE/optimized_inference/tests/noisy_fixtures.sha256")
+          base="$GITHUB_WORKSPACE/parity-base/optimized_inference"
+          for model in 2 8; do
+            weights="models/dpdfnet${model}_48khz_hr/weights.f32"
+            cmp "$base/$weights" "$weights"
+          done
+          python tools/prepare_audio_streams.py --manifest "$fixtures/streams.json" "$fixtures"/*.flac
+          python tools/compare_streams.py --runner build/ci/compare_stream \
+            --baseline "$base/build/ci/libdpdfnet.so" --candidate build/ci/libdpdfnet.so \
+            --manifest "$fixtures/streams.json" --workers 2 --output build/ci/noisy-parity.json
       - name: Preserve configuration and contract logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -77,5 +116,6 @@ jobs:
             optimized_inference/build/ci*/CMakeCache.txt
             optimized_inference/build/ci*/Testing/Temporary/LastTest.log
             optimized_inference/build/ci*/Testing/Temporary/LastTestsFailed.log
+            optimized_inference/build/ci/noisy-parity.json*
           if-no-files-found: ignore
           retention-days: 14
