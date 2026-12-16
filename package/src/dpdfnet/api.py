@@ -48,6 +48,30 @@ def download(
     return resolved.onnx_path.parent
 
 
+def _enhance_frames(
+    spec_r: np.ndarray,
+    runtime,
+    progress_callback: Optional[Callable[[int, int], None]],
+) -> np.ndarray:
+    """Copy each output directly into the result instead of retaining every frame."""
+    state = runtime.init_state.copy()
+    spec_e = np.empty(spec_r.shape, dtype=np.float32)
+    total_frames = int(spec_r.shape[1])
+    if progress_callback is not None:
+        progress_callback(0, total_frames)
+    for t in range(total_frames):
+        spec_t = np.ascontiguousarray(spec_r[:, t : t + 1, :, :], dtype=np.float32)
+        spec_e_t, state = runtime.session.run(
+            [runtime.out_spec_name, runtime.out_state_name],
+            {runtime.in_spec_name: spec_t, runtime.in_state_name: state},
+        )
+        spec_e[:, t : t + 1, :, :] = spec_e_t
+        if progress_callback is not None:
+            progress_callback(t + 1, total_frames)
+
+    return spec_e
+
+
 def enhance(
     audio: np.ndarray,
     sample_rate: int,
@@ -88,25 +112,10 @@ def enhance(
     waveform_padded = np.pad(waveform_model_sr, (0, cfg.win_len), mode="constant")
     spec_r = preprocess_waveform(waveform_padded, cfg)
 
-    state = runtime.init_state.copy()
-    frames: list[np.ndarray] = []
-    total_frames = int(spec_r.shape[1])
-    if progress_callback is not None:
-        progress_callback(0, total_frames)
-    for t in range(total_frames):
-        spec_t = np.ascontiguousarray(spec_r[:, t : t + 1, :, :], dtype=np.float32)
-        spec_e_t, state = runtime.session.run(
-            [runtime.out_spec_name, runtime.out_state_name],
-            {runtime.in_spec_name: spec_t, runtime.in_state_name: state},
-        )
-        frames.append(np.ascontiguousarray(spec_e_t, dtype=np.float32))
-        if progress_callback is not None:
-            progress_callback(t + 1, total_frames)
-
-    if not frames:
+    spec_e = _enhance_frames(spec_r, runtime, progress_callback)
+    if spec_e.shape[1] == 0:
         return waveform.copy()
 
-    spec_e = np.concatenate(frames, axis=1)
     spec_e = apply_attn_limit(spec_r, spec_e, attn_limit_db)
     enhanced_model_sr = postprocess_spec(spec_e, cfg)
     enhanced = ensure_sample_rate(enhanced_model_sr, resolved.info.sample_rate, sr_in)
@@ -144,25 +153,10 @@ def _enhance_with_runtime(
     waveform_padded = np.pad(waveform_model_sr, (0, cfg.win_len), mode="constant")
     spec_r = preprocess_waveform(waveform_padded, cfg)
 
-    state = runtime.init_state.copy()
-    frames: list[np.ndarray] = []
-    total_frames = int(spec_r.shape[1])
-    if progress_callback is not None:
-        progress_callback(0, total_frames)
-    for t in range(total_frames):
-        spec_t = np.ascontiguousarray(spec_r[:, t : t + 1, :, :], dtype=np.float32)
-        spec_e_t, state = runtime.session.run(
-            [runtime.out_spec_name, runtime.out_state_name],
-            {runtime.in_spec_name: spec_t, runtime.in_state_name: state},
-        )
-        frames.append(np.ascontiguousarray(spec_e_t, dtype=np.float32))
-        if progress_callback is not None:
-            progress_callback(t + 1, total_frames)
-
-    if not frames:
+    spec_e = _enhance_frames(spec_r, runtime, progress_callback)
+    if spec_e.shape[1] == 0:
         return waveform.copy()
 
-    spec_e = np.concatenate(frames, axis=1)
     spec_e = apply_attn_limit(spec_r, spec_e, attn_limit_db)
     enhanced_model_sr = postprocess_spec(spec_e, cfg)
     enhanced = ensure_sample_rate(enhanced_model_sr, model_sample_rate, sr_in)

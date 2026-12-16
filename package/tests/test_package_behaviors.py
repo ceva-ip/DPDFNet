@@ -118,6 +118,35 @@ def test_enhance_progress_callback_reports_frame_progress(monkeypatch) -> None:
     assert len(updates) == 5
 
 
+def test_offline_enhancement_copies_each_frame_before_the_next_run(monkeypatch) -> None:
+    from dpdfnet import api, audio, onnx_backend
+
+    frames = np.arange(24, dtype=np.float32).reshape(1, 4, 3, 2)
+    output = np.empty_like(frames[:, :1])
+
+    class _Runtime:
+        init_state = np.zeros(1, dtype=np.float32)
+        in_spec_name, in_state_name = "spec", "state"
+        out_spec_name, out_state_name = "out_spec", "out_state"
+
+        def run(self, _outputs, inputs):
+            # Model the lifetime of a session reusing a single output buffer.
+            output[:] = inputs["spec"] + inputs["state"]
+            return output, inputs["state"] + 1
+
+    runtime = _Runtime()
+    runtime.session = runtime
+    monkeypatch.setattr(onnx_backend, "infer_win_len", lambda _session, _sr: 4)
+    monkeypatch.setattr(audio, "preprocess_waveform", lambda _w, _cfg: frames)
+    monkeypatch.setattr(audio, "postprocess_spec", lambda spec, _cfg: spec.ravel())
+
+    result = api._enhance_with_runtime(
+        np.zeros(frames.size, dtype=np.float32), 16000, runtime=runtime, model_sample_rate=16000
+    )
+    expected = frames + np.arange(4, dtype=np.float32)[None, :, None, None]
+    np.testing.assert_array_equal(result, expected.ravel())
+
+
 def test_enhance_applies_attn_limit_before_postprocess(monkeypatch) -> None:
     from dpdfnet import api
 
