@@ -42,3 +42,5 @@ model_zoo/
 
 # Local preservation of optimization research and developer validation.
 /.local/
+
+/experiments/
